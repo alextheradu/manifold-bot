@@ -1,6 +1,6 @@
 # Manifold Trading Bot
 
-An autonomous prediction market trader for [Manifold Markets](https://manifold.markets) powered by Claude Sonnet via OpenRouter, Brave Search for research, and a real-time Next.js dashboard.
+An autonomous prediction market trader for [Manifold Markets](https://manifold.markets?r=d2hvc3RoYXRwb2tlbW9u) powered by Claude Sonnet via OpenRouter, Brave Search for research, and a real-time Next.js dashboard.
 
 ---
 
