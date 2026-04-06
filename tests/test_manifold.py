@@ -62,6 +62,20 @@ async def test_place_bet():
 
 
 @respx.mock
+async def test_create_post():
+    respx.post("https://api.manifold.markets/v0/create-post").mock(
+        return_value=httpx.Response(200, json={"post": {"id": "post123"}})
+    )
+    client = ManifoldClient(api_key="test-key")
+    result = await client.create_post(
+        title="Need mana",
+        content={"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "please donate mana"}]}]},
+    )
+    await client.close()
+    assert result["post"]["id"] == "post123"
+
+
+@respx.mock
 async def test_get_portfolio():
     respx.get("https://api.manifold.markets/v0/get-user-portfolio").mock(
         return_value=httpx.Response(200, json=FAKE_PORTFOLIO)

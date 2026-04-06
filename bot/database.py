@@ -144,3 +144,16 @@ class Database:
         )
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
+
+    async def has_event_since(self, message_prefix: str, since: datetime) -> bool:
+        cursor = await self._conn.execute(
+            """
+            SELECT 1
+            FROM events
+            WHERE message LIKE ? AND created_at >= ?
+            LIMIT 1
+            """,
+            (f"{message_prefix}%", since.isoformat()),
+        )
+        row = await cursor.fetchone()
+        return row is not None

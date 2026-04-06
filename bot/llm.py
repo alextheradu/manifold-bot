@@ -68,6 +68,29 @@ Recent web search context:
 
 Should you sell this position now or hold?"""
 
+LOW_MANA_SYSTEM_PROMPT = """You write donation appeals for a disclosed automated Manifold trading bot.
+
+Requirements:
+- State clearly that the speaker is a bot / automated trading system.
+- Mention the current mana balance and the low-balance threshold.
+- Explain that the bot needs mana to keep trading, stay active, and produce public reasoning.
+- Ask directly for donations.
+- Sound sincere, humble, and somewhat desperate, but do not claim to be human, conscious, or in distress.
+- Keep it concise: 90 to 180 words.
+
+Respond with ONLY valid JSON:
+{
+  "title": "a short forum post title, max 160 characters",
+  "body": "the final forum post body as plain text"
+}"""
+
+LOW_MANA_USER_TEMPLATE = """Bot name: {bot_name}
+Username: {bot_username}
+Current balance: M${balance:.2f}
+Low-balance threshold: M${threshold:.2f}
+
+Write a candid appeal asking the Manifold community to donate mana so this bot can keep trading."""
+
 
 class LLMClient:
     def __init__(self, api_key: str, model: str):
@@ -76,6 +99,15 @@ class LLMClient:
             api_key=api_key,
             base_url="https://openrouter.ai/api/v1",
         )
+
+    @staticmethod
+    def _parse_json_response(raw: str) -> dict:
+        raw = raw.strip()
+        if raw.startswith("```"):
+            raw = raw.split("```")[1]
+            if raw.startswith("json"):
+                raw = raw[4:]
+        return json.loads(raw)
 
     async def decide(
         self,
@@ -97,13 +129,7 @@ class LLMClient:
             temperature=0.3,
             max_tokens=1024,
         )
-        raw = completion.choices[0].message.content.strip()
-        # strip markdown code fences if present
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-        data = json.loads(raw)
+        data = self._parse_json_response(completion.choices[0].message.content)
         return LLMDecision(
             action=TradeAction(data["action"]),
             outcome=BetOutcome(data["outcome"]) if data.get("outcome") else None,
@@ -147,10 +173,33 @@ class LLMClient:
             temperature=0.3,
             max_tokens=512,
         )
-        raw = completion.choices[0].message.content.strip()
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-        data = json.loads(raw)
+        data = self._parse_json_response(completion.choices[0].message.content)
         return {"action": data["action"], "confidence": float(data["confidence"]), "reasoning": data["reasoning"]}
+
+    async def generate_low_mana_appeal(
+        self,
+        bot_name: str,
+        bot_username: str,
+        balance: float,
+        threshold: float,
+    ) -> dict:
+        user_msg = LOW_MANA_USER_TEMPLATE.format(
+            bot_name=bot_name,
+            bot_username=bot_username or "unknown",
+            balance=balance,
+            threshold=threshold,
+        )
+        completion = await self._openai.chat.completions.create(
+            model=self._model,
+            messages=[
+                {"role": "system", "content": LOW_MANA_SYSTEM_PROMPT},
+                {"role": "user", "content": user_msg},
+            ],
+            temperature=0.8,
+            max_tokens=400,
+        )
+        data = self._parse_json_response(completion.choices[0].message.content)
+        return {
+            "title": data["title"].strip(),
+            "body": data["body"].strip(),
+        }

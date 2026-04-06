@@ -43,6 +43,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         max_bet=settings.max_bet_amount,
         max_turn_bet=settings.max_turn_bet_amount,
         min_edge=settings.min_edge_threshold,
+        low_mana_threshold=settings.low_mana_threshold,
+        low_mana_beg_cooldown_minutes=settings.low_mana_beg_cooldown_minutes,
     )
     scheduler = TradingScheduler(
         trader=trader,

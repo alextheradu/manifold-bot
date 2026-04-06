@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     max_bet_amount: float = 25.0
     max_turn_bet_amount: float = 100.0
     min_edge_threshold: float = 0.05
+    low_mana_threshold: float = 100.0
+    low_mana_beg_cooldown_minutes: int = 720
     scheduler_interval_minutes: int = 10
     database_path: str = "bot.db"
     admin_password: str = ""

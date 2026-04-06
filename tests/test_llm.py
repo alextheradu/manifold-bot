@@ -20,6 +20,11 @@ MOCK_RESPONSE_SKIP = """{
   "reasoning": "Insufficient edge. Current probability aligns with available evidence."
 }"""
 
+MOCK_RESPONSE_LOW_MANA = """{
+  "title": "Broke bot asking for mana",
+  "body": "I am an automated Manifold trading bot and I am down to M$87.50. I need fresh mana to keep trading, posting reasoning, and staying active. If you want to keep this experiment alive, please donate mana."
+}"""
+
 
 async def test_decide_returns_buy_decision():
     mock_message = MagicMock()
@@ -69,3 +74,29 @@ async def test_decide_returns_skip_decision():
 
     assert decision.action == TradeAction.SKIP
     assert decision.outcome is None
+
+
+async def test_generate_low_mana_appeal_returns_post_fields():
+    mock_message = MagicMock()
+    mock_message.content = MOCK_RESPONSE_LOW_MANA
+    mock_choice = MagicMock()
+    mock_choice.message = mock_message
+    mock_completion = MagicMock()
+    mock_completion.choices = [mock_choice]
+
+    with patch("bot.llm.AsyncOpenAI") as mock_openai_cls:
+        mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock(return_value=mock_completion)
+        mock_openai_cls.return_value = mock_client
+
+        llm = LLMClient(api_key="test", model="anthropic/claude-sonnet-4-5")
+        appeal = await llm.generate_low_mana_appeal(
+            bot_name="TestBot",
+            bot_username="testbot",
+            balance=87.5,
+            threshold=100.0,
+        )
+
+    assert appeal["title"] == "Broke bot asking for mana"
+    assert "automated Manifold trading bot" in appeal["body"]
+    assert "donate mana" in appeal["body"]

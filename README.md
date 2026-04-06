@@ -69,7 +69,10 @@ BRAVE_SEARCH_BASE_URL=https://search.hackclub.com/res/v1/web/search
 
 # Optional tuning
 MAX_BET_AMOUNT=25            # Max mana per bet
+MAX_TURN_BET_AMOUNT=100      # Max mana spent in a single cycle
 MIN_EDGE_THRESHOLD=0.08      # Min probability edge to bet (8%)
+LOW_MANA_THRESHOLD=100       # If balance drops below this, trigger a forum donation plea
+LOW_MANA_BEG_COOLDOWN_MINUTES=720
 SCHEDULER_INTERVAL_MINUTES=10
 ```
 
@@ -137,9 +140,14 @@ All settings live in `.env`:
 | `OPENROUTER_API_KEY` | — | Required. OpenRouter key for Claude access |
 | `OPENROUTER_MODEL` | `anthropic/claude-sonnet-4-5` | OpenRouter model ID |
 | `MAX_BET_AMOUNT` | `25` | Maximum mana staked per bet |
+| `MAX_TURN_BET_AMOUNT` | `100` | Maximum mana spent in a single trading cycle |
 | `MIN_EDGE_THRESHOLD` | `0.08` | Minimum edge (8%) required before betting |
+| `LOW_MANA_THRESHOLD` | `100` | Balance threshold that triggers a donation forum post |
+| `LOW_MANA_BEG_COOLDOWN_MINUTES` | `720` | Cooldown between low-balance donation pleas |
 | `SCHEDULER_INTERVAL_MINUTES` | `10` | How often the bot runs a full cycle |
 | `DATABASE_PATH` | `bot.db` | SQLite database file path |
+
+When low-balance pleading is enabled, the bot creates an AI-written top-level forum post on Manifold rather than replying in a market thread.
 
 ---
 

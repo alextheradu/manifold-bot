@@ -67,6 +67,14 @@ class ManifoldClient:
         r.raise_for_status()
         return r.json()
 
+    async def create_post(self, title: str, content: dict, visibility: str = "public") -> dict:
+        r = await self._client.post(
+            f"{MANIFOLD_BASE}/create-post",
+            json={"title": title, "content": content, "visibility": visibility},
+        )
+        r.raise_for_status()
+        return r.json()
+
     async def get_bets(self, user_id: str, limit: int = 50) -> list[dict]:
         r = await self._client.get(
             f"{MANIFOLD_BASE}/bets",

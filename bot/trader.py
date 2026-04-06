@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from bot.manifold import ManifoldClient
 from bot.brave_search import BraveSearchClient
 from bot.llm import LLMClient
@@ -18,9 +18,11 @@ class Trader:
         llm: LLMClient,
         db: Database,
         ws_manager: WebSocketManager,
-        max_bet: float,
-        max_turn_bet: float,
-        min_edge: float,
+        max_bet: float = 25.0,
+        max_turn_bet: float = 100.0,
+        min_edge: float = 0.05,
+        low_mana_threshold: float = 100.0,
+        low_mana_beg_cooldown_minutes: int = 720,
     ):
         self.manifold = manifold
         self.brave = brave
@@ -30,6 +32,31 @@ class Trader:
         self.max_bet = max_bet
         self.max_turn_bet = max_turn_bet
         self.min_edge = min_edge
+        self.low_mana_threshold = low_mana_threshold
+        self.low_mana_beg_cooldown_minutes = low_mana_beg_cooldown_minutes
+
+    @staticmethod
+    def _plain_text_to_tiptap(text: str) -> dict:
+        paragraphs = []
+        for block in (part.strip() for part in text.split("\n\n")):
+            if not block:
+                continue
+            lines = [line.strip() for line in block.splitlines() if line.strip()]
+            paragraph_text = " ".join(lines)
+            if not paragraph_text:
+                continue
+            paragraphs.append({
+                "type": "paragraph",
+                "content": [{"type": "text", "text": paragraph_text}],
+            })
+
+        if not paragraphs:
+            paragraphs = [{
+                "type": "paragraph",
+                "content": [{"type": "text", "text": text.strip() or "Please donate mana."}],
+            }]
+
+        return {"type": "doc", "content": paragraphs}
 
     def _scale_bet(self, confidence: float) -> float:
         """Scale bet size by confidence: 0.5 → 50% of max, 1.0 → 100%."""
@@ -45,6 +72,44 @@ class Trader:
             "message": message,
             "created_at": event.created_at.isoformat(),
         }})
+
+    async def _maybe_post_low_mana_appeal(self, me: dict, balance: float):
+        if balance >= self.low_mana_threshold:
+            return
+
+        if me.get("isBannedFromPosting"):
+            await self._emit("error", "Low-balance appeal skipped because the account cannot create forum posts")
+            return
+
+        cooldown_start = datetime.now(timezone.utc) - timedelta(minutes=self.low_mana_beg_cooldown_minutes)
+        already_posted = await self.db.has_event_since("LOW_MANA_APPEAL_POSTED", cooldown_start)
+        if already_posted:
+            return
+
+        bot_name = me.get("name") or me.get("username") or "Manifold trading bot"
+        bot_username = me.get("username", "")
+
+        try:
+            appeal = await self.llm.generate_low_mana_appeal(
+                bot_name=bot_name,
+                bot_username=bot_username,
+                balance=balance,
+                threshold=self.low_mana_threshold,
+            )
+            post = await self.manifold.create_post(
+                title=appeal["title"],
+                content=self._plain_text_to_tiptap(appeal["body"]),
+            )
+        except Exception as e:
+            await self._emit("error", f"Low-mana appeal failed: {e}")
+            return
+
+        post_id = post.get("post", {}).get("id") or post.get("id") or "unknown"
+        await self._emit(
+            "info",
+            "LOW_MANA_APPEAL_POSTED "
+            f"post={post_id} balance=M${balance:.2f}"
+        )
 
     async def run_cycle(self) -> dict:
         await self._emit("info", "Trading cycle started")
@@ -64,6 +129,8 @@ class Trader:
             "portfolio_value": snap.portfolio_value,
             "total_pnl": snap.total_pnl,
         }})
+
+        await self._maybe_post_low_mana_appeal(me=me, balance=snap.balance)
 
         # --- Evaluate existing positions first ---
         await self._evaluate_positions(user_id)

@@ -1,7 +1,7 @@
 from unittest.mock import AsyncMock
 from bot.trader import Trader
 from bot.models import (
-    MarketSnapshot, LLMDecision, TradeAction, BetOutcome,
+    BotEvent, MarketSnapshot, LLMDecision, TradeAction, BetOutcome,
 )
 from datetime import datetime, timezone
 
@@ -24,6 +24,7 @@ async def test_trader_executes_buy_when_edge_sufficient(db):
     manifold.get_portfolio.return_value = {
         "balance": 1000.0, "investmentValue": 100.0, "totalPnl": 5.0
     }
+    manifold.get_positions.return_value = []
     manifold.search_markets.return_value = [make_market(0.35)]
     manifold.place_bet.return_value = {"betId": "bet1", "shares": 28.5, "amount": 10.0}
 
@@ -43,7 +44,7 @@ async def test_trader_executes_buy_when_edge_sufficient(db):
 
     trader = Trader(
         manifold=manifold, brave=brave, llm=llm,
-        db=db, ws_manager=ws, max_bet=25.0, min_edge=0.08
+        db=db, ws_manager=ws, max_bet=25.0, max_turn_bet=100.0, min_edge=0.08
     )
     result = await trader.run_cycle()
 
@@ -60,6 +61,7 @@ async def test_trader_skips_when_insufficient_edge(db):
     manifold.get_portfolio.return_value = {
         "balance": 1000.0, "investmentValue": 0.0, "totalPnl": 0.0
     }
+    manifold.get_positions.return_value = []
     manifold.search_markets.return_value = [make_market(0.50)]
 
     brave = AsyncMock()
@@ -78,7 +80,7 @@ async def test_trader_skips_when_insufficient_edge(db):
 
     trader = Trader(
         manifold=manifold, brave=brave, llm=llm,
-        db=db, ws_manager=ws, max_bet=25.0, min_edge=0.08
+        db=db, ws_manager=ws, max_bet=25.0, max_turn_bet=100.0, min_edge=0.08
     )
     result = await trader.run_cycle()
 
@@ -92,6 +94,7 @@ async def test_trader_scales_bet_by_confidence(db):
     manifold.get_portfolio.return_value = {
         "balance": 1000.0, "investmentValue": 0.0, "totalPnl": 0.0
     }
+    manifold.get_positions.return_value = []
     manifold.search_markets.return_value = [make_market(0.30)]
     manifold.place_bet.return_value = {"betId": "bet1", "shares": 10.0, "amount": 5.0}
 
@@ -111,10 +114,82 @@ async def test_trader_scales_bet_by_confidence(db):
 
     trader = Trader(
         manifold=manifold, brave=brave, llm=llm,
-        db=db, ws_manager=ws, max_bet=25.0, min_edge=0.08
+        db=db, ws_manager=ws, max_bet=25.0, max_turn_bet=100.0, min_edge=0.08
     )
     result = await trader.run_cycle()
 
     call_kwargs = manifold.place_bet.call_args
     bet_amount = call_kwargs.kwargs["amount"]
     assert 5.0 <= bet_amount <= 25.0
+
+
+async def test_trader_posts_low_mana_appeal_once_when_balance_drops(db):
+    manifold = AsyncMock()
+    manifold.get_me.return_value = {"id": "usr1", "balance": 90.0, "name": "TestBot", "username": "testbot"}
+    manifold.get_portfolio.return_value = {
+        "balance": 90.0, "investmentValue": 0.0, "totalPnl": -10.0
+    }
+    manifold.get_positions.return_value = []
+    manifold.search_markets.return_value = []
+    manifold.create_post.return_value = {"post": {"id": "post123"}}
+
+    brave = AsyncMock()
+    llm = AsyncMock()
+    llm.generate_low_mana_appeal.return_value = {
+        "title": "Need mana",
+        "body": "Please donate mana.\n\nI am nearly broke.",
+    }
+    ws = AsyncMock()
+
+    trader = Trader(
+        manifold=manifold,
+        brave=brave,
+        llm=llm,
+        db=db,
+        ws_manager=ws,
+        low_mana_threshold=100.0,
+        low_mana_beg_cooldown_minutes=720,
+    )
+
+    await trader.run_cycle()
+
+    llm.generate_low_mana_appeal.assert_called_once()
+    manifold.create_post.assert_called_once()
+    call_kwargs = manifold.create_post.call_args.kwargs
+    assert call_kwargs["title"] == "Need mana"
+    assert call_kwargs["content"]["type"] == "doc"
+    assert len(call_kwargs["content"]["content"]) == 2
+
+
+async def test_trader_respects_low_mana_appeal_cooldown(db):
+    manifold = AsyncMock()
+    manifold.get_me.return_value = {"id": "usr1", "balance": 90.0, "name": "TestBot", "username": "testbot"}
+    manifold.get_portfolio.return_value = {
+        "balance": 90.0, "investmentValue": 0.0, "totalPnl": -10.0
+    }
+    manifold.get_positions.return_value = []
+    manifold.search_markets.return_value = []
+
+    brave = AsyncMock()
+    llm = AsyncMock()
+    ws = AsyncMock()
+
+    await db.insert_event(BotEvent(
+        level="info",
+        message="LOW_MANA_APPEAL_POSTED post=post123 balance=M$90.00",
+    ))
+
+    trader = Trader(
+        manifold=manifold,
+        brave=brave,
+        llm=llm,
+        db=db,
+        ws_manager=ws,
+        low_mana_threshold=100.0,
+        low_mana_beg_cooldown_minutes=720,
+    )
+
+    await trader.run_cycle()
+
+    llm.generate_low_mana_appeal.assert_not_called()
+    manifold.create_post.assert_not_called()
