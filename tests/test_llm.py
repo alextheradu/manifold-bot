@@ -1,0 +1,71 @@
+import pytest
+from unittest.mock import AsyncMock, MagicMock, patch
+from bot.llm import LLMClient
+from bot.models import LLMDecision, TradeAction, BetOutcome
+
+
+MOCK_RESPONSE_BUY = """{
+  "action": "BUY",
+  "outcome": "YES",
+  "confidence": 0.72,
+  "edge": 0.12,
+  "reasoning": "Recent news strongly suggests this event is more likely than the current 32% probability implies. Multiple credible sources indicate a 44% base rate."
+}"""
+
+MOCK_RESPONSE_SKIP = """{
+  "action": "SKIP",
+  "outcome": null,
+  "confidence": 0.4,
+  "edge": 0.02,
+  "reasoning": "Insufficient edge. Current probability aligns with available evidence."
+}"""
+
+
+async def test_decide_returns_buy_decision():
+    mock_message = MagicMock()
+    mock_message.content = MOCK_RESPONSE_BUY
+    mock_choice = MagicMock()
+    mock_choice.message = mock_message
+    mock_completion = MagicMock()
+    mock_completion.choices = [mock_choice]
+
+    with patch("bot.llm.AsyncOpenAI") as mock_openai_cls:
+        mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock(return_value=mock_completion)
+        mock_openai_cls.return_value = mock_client
+
+        llm = LLMClient(api_key="test", model="anthropic/claude-sonnet-4-5")
+        decision = await llm.decide(
+            market_question="Will AGI arrive by 2027?",
+            current_probability=0.32,
+            search_context="Multiple sources suggest 44% likelihood.",
+        )
+
+    assert decision.action == TradeAction.BUY
+    assert decision.outcome == BetOutcome.YES
+    assert decision.confidence == 0.72
+    assert decision.edge == 0.12
+
+
+async def test_decide_returns_skip_decision():
+    mock_message = MagicMock()
+    mock_message.content = MOCK_RESPONSE_SKIP
+    mock_choice = MagicMock()
+    mock_choice.message = mock_message
+    mock_completion = MagicMock()
+    mock_completion.choices = [mock_choice]
+
+    with patch("bot.llm.AsyncOpenAI") as mock_openai_cls:
+        mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock(return_value=mock_completion)
+        mock_openai_cls.return_value = mock_client
+
+        llm = LLMClient(api_key="test", model="anthropic/claude-sonnet-4-5")
+        decision = await llm.decide(
+            market_question="Will X happen?",
+            current_probability=0.50,
+            search_context="No clear evidence.",
+        )
+
+    assert decision.action == TradeAction.SKIP
+    assert decision.outcome is None

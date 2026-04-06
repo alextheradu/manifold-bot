@@ -1,0 +1,292 @@
+from datetime import datetime, timezone
+from bot.manifold import ManifoldClient
+from bot.brave_search import BraveSearchClient
+from bot.llm import LLMClient
+from bot.database import Database
+from bot.ws_manager import WebSocketManager
+from bot.models import (
+    TradeAction, BetOutcome, TradeRecord, ThinkingEntry,
+    BalanceSnapshot, BotEvent
+)
+
+
+class Trader:
+    def __init__(
+        self,
+        manifold: ManifoldClient,
+        brave: BraveSearchClient,
+        llm: LLMClient,
+        db: Database,
+        ws_manager: WebSocketManager,
+        max_bet: float,
+        max_turn_bet: float,
+        min_edge: float,
+    ):
+        self.manifold = manifold
+        self.brave = brave
+        self.llm = llm
+        self.db = db
+        self.ws = ws_manager
+        self.max_bet = max_bet
+        self.max_turn_bet = max_turn_bet
+        self.min_edge = min_edge
+
+    def _scale_bet(self, confidence: float) -> float:
+        """Scale bet size by confidence: 0.5 → 50% of max, 1.0 → 100%."""
+        raw = confidence * self.max_bet
+        # Round to nearest 0.25, min 1.0
+        return max(1.0, round(raw * 4) / 4)
+
+    async def _emit(self, level: str, message: str):
+        event = BotEvent(level=level, message=message)
+        await self.db.insert_event(event)
+        await self.ws.broadcast({"type": "event", "data": {
+            "level": level,
+            "message": message,
+            "created_at": event.created_at.isoformat(),
+        }})
+
+    async def run_cycle(self) -> dict:
+        await self._emit("info", "Trading cycle started")
+
+        me = await self.manifold.get_me()
+        user_id = me["id"]
+        portfolio = await self.manifold.get_portfolio(user_id)
+
+        snap = BalanceSnapshot(
+            balance=portfolio["balance"],
+            portfolio_value=portfolio["balance"] + portfolio.get("investmentValue", 0),
+            total_pnl=portfolio.get("totalPnl", 0),
+        )
+        await self.db.insert_balance_snapshot(snap)
+        await self.ws.broadcast({"type": "balance", "data": {
+            "balance": snap.balance,
+            "portfolio_value": snap.portfolio_value,
+            "total_pnl": snap.total_pnl,
+        }})
+
+        # --- Evaluate existing positions first ---
+        await self._evaluate_positions(user_id)
+
+        # Fetch from multiple sort strategies to get a diverse candidate pool
+        seen_ids: set[str] = set()
+        all_markets = []
+        for sort in ("liquidity", "score", "newest"):
+            batch = await self.manifold.search_markets(
+                sort=sort, filter="open", contract_type="BINARY", limit=40
+            )
+            for m in batch:
+                if m.id not in seen_ids:
+                    seen_ids.add(m.id)
+                    all_markets.append(m)
+
+        trades_executed = 0
+        markets_analyzed = 0
+        turn_spent = 0.0
+
+        for market in all_markets:
+            # Skip markets closing very soon (< 6 hours) or in the distant future (> 2 years)
+            if market.close_time:
+                now = datetime.now(timezone.utc)
+                close = market.close_time.replace(tzinfo=timezone.utc) if market.close_time.tzinfo is None else market.close_time
+                hours_left = (close - now).total_seconds() / 3600
+                if hours_left < 6 or hours_left > 17520:
+                    continue
+
+            # Skip markets already near certainty (< 3% or > 97%) — no edge possible
+            if market.probability < 0.03 or market.probability > 0.97:
+                continue
+
+            markets_analyzed += 1
+            await self._emit("info", f"Analyzing: {market.question[:60]}...")
+
+            # Research
+            query = f"{market.question} news 2026 evidence"
+            search_context = await self.brave.search_and_summarize(query, count=5)
+
+            # LLM decision
+            decision = await self.llm.decide(
+                market_question=market.question,
+                current_probability=market.probability,
+                search_context=search_context,
+            )
+
+            # Log thinking
+            thinking = ThinkingEntry(
+                market_id=market.id,
+                market_question=market.question,
+                search_queries=[query],
+                search_summary=search_context,
+                reasoning=decision.reasoning,
+                decision=decision.action,
+            )
+            await self.db.insert_thinking(thinking)
+            await self.ws.broadcast({"type": "thinking", "data": {
+                "market_question": market.question,
+                "reasoning": decision.reasoning,
+                "decision": decision.action.value,
+                "confidence": decision.confidence,
+                "created_at": thinking.created_at.isoformat(),
+            }})
+
+            if decision.action == TradeAction.SKIP or decision.edge < self.min_edge:
+                await self._emit("info", f"SKIP {market.question[:40]}: edge {decision.edge:.2%}")
+                continue
+
+            # Execute
+            bet_amount = self._scale_bet(decision.confidence)
+
+            # Hard per-cycle spending cap — stop buying if budget exhausted
+            if turn_spent + bet_amount > self.max_turn_bet:
+                remaining = self.max_turn_bet - turn_spent
+                await self._emit(
+                    "info",
+                    f"Turn budget exhausted (M${turn_spent:.0f}/M${self.max_turn_bet:.0f}). "
+                    f"Sell positions next cycle to free up budget."
+                )
+                break
+
+            try:
+                result = await self.manifold.place_bet(
+                    contract_id=market.id,
+                    outcome=decision.outcome.value,
+                    amount=bet_amount,
+                )
+                turn_spent += bet_amount
+                trades_executed += 1
+                trade = TradeRecord(
+                    market_id=market.id,
+                    market_question=market.question,
+                    market_url=market.url,
+                    action=TradeAction.BUY,
+                    outcome=decision.outcome,
+                    amount=bet_amount,
+                    probability_at_trade=market.probability,
+                    shares=result.get("shares"),
+                    bet_id=result.get("betId"),
+                )
+                await self.db.insert_trade(trade)
+                await self.ws.broadcast({"type": "trade", "data": {
+                    "market_question": market.question,
+                    "market_url": market.url,
+                    "outcome": decision.outcome.value,
+                    "amount": bet_amount,
+                    "probability_at_trade": market.probability,
+                    "executed_at": trade.executed_at.isoformat(),
+                }})
+                await self._emit(
+                    "trade",
+                    f"BET {decision.outcome.value} M${bet_amount} on: {market.question[:50]}"
+                )
+            except Exception as e:
+                await self._emit("error", f"Bet failed for {market.id}: {e}")
+
+        await self._emit("info", f"Cycle complete — {trades_executed} trades on {markets_analyzed} markets")
+        return {"trades_executed": trades_executed, "markets_analyzed": markets_analyzed}
+
+    async def _evaluate_positions(self, user_id: str):
+        """Check all open positions and sell any the LLM recommends exiting."""
+        try:
+            positions = await self.manifold.get_positions(user_id)
+        except Exception as e:
+            await self._emit("error", f"Failed to fetch positions: {e}")
+            return
+
+        if not positions:
+            return
+
+        await self._emit("info", f"Reviewing {len(positions)} open position(s)...")
+
+        for pos in positions:
+            contract_id = pos["contractId"]
+            outcome = pos["outcome"]
+            net_shares = pos["net_shares"]
+            total_spent = pos["total_spent"]
+            entry_prob = (total_spent / net_shares) if net_shares > 0 else 0.5
+
+            try:
+                market_data = await self.manifold.get_market(contract_id)
+            except Exception as e:
+                await self._emit("error", f"Failed to fetch market {contract_id}: {e}")
+                continue
+
+            current_prob = market_data.get("probability", 0.5)
+            question = market_data.get("question", pos.get("question", contract_id))
+            url = market_data.get("url", pos.get("url", ""))
+
+            close_ts = market_data.get("closeTime")
+            now = datetime.now(timezone.utc)
+            hours_left = (
+                (datetime.utcfromtimestamp(close_ts / 1000).replace(tzinfo=timezone.utc) - now).total_seconds() / 3600
+                if close_ts else 8760
+            )
+
+            # Search for current context on this market
+            query = f"{question} latest news 2026"
+            search_context = await self.brave.search_and_summarize(query, count=3)
+
+            try:
+                sell_decision = await self.llm.decide_sell(
+                    market_question=question,
+                    outcome=outcome,
+                    shares=net_shares,
+                    entry_prob=entry_prob,
+                    current_prob=current_prob,
+                    hours_left=hours_left,
+                    search_context=search_context,
+                )
+            except Exception as e:
+                await self._emit("error", f"LLM sell decision failed for {contract_id}: {e}")
+                continue
+
+            # Log the thinking
+            thinking = ThinkingEntry(
+                market_id=contract_id,
+                market_question=question,
+                search_queries=[query],
+                search_summary=search_context,
+                reasoning=sell_decision["reasoning"],
+                decision=TradeAction.SELL if sell_decision["action"] == "SELL" else TradeAction.SKIP,
+            )
+            await self.db.insert_thinking(thinking)
+            await self.ws.broadcast({"type": "thinking", "data": {
+                "market_question": f"[POSITION REVIEW] {question}",
+                "reasoning": sell_decision["reasoning"],
+                "decision": sell_decision["action"],
+                "confidence": sell_decision["confidence"],
+                "created_at": thinking.created_at.isoformat(),
+            }})
+
+            if sell_decision["action"] != "SELL":
+                await self._emit("info", f"HOLD {outcome} position: {question[:50]}")
+                continue
+
+            # Execute sell
+            try:
+                result = await self.manifold.sell_shares(contract_id, outcome, net_shares)
+                pnl = result.get("saleValue", 0.0) - total_spent
+                trade = TradeRecord(
+                    market_id=contract_id,
+                    market_question=question,
+                    market_url=url,
+                    action=TradeAction.SELL,
+                    outcome=BetOutcome(outcome),
+                    amount=result.get("saleValue", 0.0),
+                    probability_at_trade=current_prob,
+                    pnl=pnl,
+                )
+                await self.db.insert_trade(trade)
+                await self.ws.broadcast({"type": "trade", "data": {
+                    "market_question": question,
+                    "market_url": url,
+                    "outcome": outcome,
+                    "amount": result.get("saleValue", 0.0),
+                    "probability_at_trade": current_prob,
+                    "executed_at": trade.executed_at.isoformat(),
+                    "action": "SELL",
+                    "pnl": pnl,
+                }})
+                pnl_str = f"M${pnl:+.2f}"
+                await self._emit("trade", f"SOLD {outcome} {net_shares:.1f} shares ({pnl_str}): {question[:45]}")
+            except Exception as e:
+                await self._emit("error", f"Sell failed for {contract_id}: {e}")
