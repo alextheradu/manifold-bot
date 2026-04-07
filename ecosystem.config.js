@@ -4,7 +4,7 @@ module.exports = {
       name: "manifold-bot",
       script: ".venv/bin/uvicorn",
       args: "bot.main:app --host 0.0.0.0 --port 3181",
-      cwd: "/Users/alexradu/Documents/non-webdev/Tanser/manifold-bot",
+      cwd: "/srv/md0/alexradu/websites/manifold-bot",
       interpreter: "none",
       env: {
         PYTHONUNBUFFERED: "1",

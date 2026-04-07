@@ -39,7 +39,7 @@ export interface BotEvent {
 }
 
 export interface BotStatus {
-  bot_status: "idle" | "running" | "error";
+  bot_status: "idle" | "running" | "error" | "paused";
   next_run_at: string | null;
 }
 

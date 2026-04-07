@@ -89,8 +89,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "recent_trades": trades,
             "recent_thinking": thinking,
             "recent_events": events,
-            "bot_status": ws_manager._bot_status,
-            "next_run_at": ws_manager._next_run_at,
+            "bot_status": "paused" if scheduler._paused else ws_manager._bot_status,
+            "next_run_at": None if scheduler._paused else ws_manager._next_run_at,
         }
 
     @app.get("/api/trades")
@@ -122,6 +122,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(409, "Cycle already running")
         background_tasks.add_task(scheduler._execute)
         return {"status": "started"}
+
+    @app.post("/api/pause")
+    async def pause_scheduler(body: RunNowRequest):
+        if not settings.admin_password:
+            raise HTTPException(403, "Admin password not configured")
+        if not secrets.compare_digest(body.password, settings.admin_password):
+            raise HTTPException(401, "Invalid password")
+        if scheduler._paused:
+            raise HTTPException(409, "Already paused")
+        await scheduler.pause()
+        return {"status": "paused"}
+
+    @app.post("/api/resume")
+    async def resume_scheduler(body: RunNowRequest):
+        if not settings.admin_password:
+            raise HTTPException(403, "Admin password not configured")
+        if not secrets.compare_digest(body.password, settings.admin_password):
+            raise HTTPException(401, "Invalid password")
+        if not scheduler._paused:
+            raise HTTPException(409, "Not paused")
+        await scheduler.resume()
+        return {"status": "resumed"}
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket):

@@ -193,3 +193,103 @@ async def test_trader_respects_low_mana_appeal_cooldown(db):
 
     llm.generate_low_mana_appeal.assert_not_called()
     manifold.create_post.assert_not_called()
+
+
+async def test_trader_does_not_sell_losing_position_without_explicit_downtrend_thesis(db):
+    manifold = AsyncMock()
+    manifold.get_me.return_value = {"id": "usr1", "balance": 1000.0}
+    manifold.get_portfolio.return_value = {
+        "balance": 1000.0, "investmentValue": 100.0, "totalPnl": -20.0
+    }
+    manifold.get_positions.return_value = [{
+        "contractId": "mkt1",
+        "outcome": "YES",
+        "net_shares": 100.0,
+        "total_spent": 60.0,
+        "question": "Will AGI arrive by 2027?",
+        "url": "https://manifold.markets/test",
+    }]
+    manifold.get_market.return_value = {
+        "isResolved": False,
+        "probability": 0.40,
+        "question": "Will AGI arrive by 2027?",
+        "url": "https://manifold.markets/test",
+        "closeTime": int(datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp() * 1000),
+    }
+    manifold.search_markets.return_value = []
+
+    brave = AsyncMock()
+    brave.search_and_summarize.return_value = "Some negative evidence, but nothing conclusive."
+
+    llm = AsyncMock()
+    llm.decide_sell.return_value = {
+        "action": "SELL",
+        "confidence": 0.74,
+        "reasoning": "Momentum looks weak.",
+        "expects_further_move_against_position": False,
+    }
+
+    ws = AsyncMock()
+
+    trader = Trader(
+        manifold=manifold,
+        brave=brave,
+        llm=llm,
+        db=db,
+        ws_manager=ws,
+    )
+
+    await trader.run_cycle()
+
+    manifold.sell_shares.assert_not_called()
+
+
+async def test_trader_can_sell_losing_position_with_explicit_downtrend_thesis(db):
+    manifold = AsyncMock()
+    manifold.get_me.return_value = {"id": "usr1", "balance": 1000.0}
+    manifold.get_portfolio.return_value = {
+        "balance": 1000.0, "investmentValue": 100.0, "totalPnl": -20.0
+    }
+    manifold.get_positions.return_value = [{
+        "contractId": "mkt1",
+        "outcome": "YES",
+        "net_shares": 100.0,
+        "total_spent": 60.0,
+        "question": "Will AGI arrive by 2027?",
+        "url": "https://manifold.markets/test",
+    }]
+    market_data = {
+        "isResolved": False,
+        "probability": 0.40,
+        "question": "Will AGI arrive by 2027?",
+        "url": "https://manifold.markets/test",
+        "closeTime": int(datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp() * 1000),
+    }
+    manifold.get_market.side_effect = [market_data, market_data]
+    manifold.sell_shares.return_value = {"saleValue": 40.0}
+    manifold.search_markets.return_value = []
+
+    brave = AsyncMock()
+    brave.search_and_summarize.return_value = "Negative evidence remains strong and worsening."
+
+    llm = AsyncMock()
+    llm.decide_sell.return_value = {
+        "action": "SELL",
+        "confidence": 0.82,
+        "reasoning": "The evidence suggests the probability will keep falling.",
+        "expects_further_move_against_position": True,
+    }
+
+    ws = AsyncMock()
+
+    trader = Trader(
+        manifold=manifold,
+        brave=brave,
+        llm=llm,
+        db=db,
+        ws_manager=ws,
+    )
+
+    await trader.run_cycle()
+
+    manifold.sell_shares.assert_called_once_with("mkt1", "YES", 100.0)

@@ -1,6 +1,8 @@
 "use client";
-import { motion } from "motion/react";
+import { useRef, useEffect, useState } from "react";
+import { motion, AnimatePresence } from "motion/react";
 import { TrendingUp, TrendingDown } from "lucide-react";
+import { useAnimatedCounter } from "@/hooks/useAnimatedCounter";
 
 interface Props {
   balance: number;
@@ -8,11 +10,28 @@ interface Props {
   totalPnl: number;
 }
 
-const fmt = (n: number) =>
+const fmtInt = (n: number) =>
+  `M${Math.abs(Math.round(n)).toLocaleString("en-US")}`;
+
+const fmtShort = (n: number) =>
   `M${Math.abs(n).toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
 
 export function BalanceCard({ balance, portfolioValue, totalPnl }: Props) {
   const isPositive = totalPnl >= 0;
+  const balanceRef = useRef<HTMLSpanElement>(null);
+  const prevBalance = useRef(balance);
+  const [flashDir, setFlashDir] = useState<"up" | "down" | null>(null);
+
+  // Flash ring + track direction on balance change
+  useEffect(() => {
+    if (prevBalance.current === balance) return;
+    setFlashDir(balance > prevBalance.current ? "up" : "down");
+    prevBalance.current = balance;
+    const t = setTimeout(() => setFlashDir(null), 900);
+    return () => clearTimeout(t);
+  }, [balance]);
+
+  useAnimatedCounter(balance, balanceRef, fmtInt, { duration: 0.85, ease: "power3.out" });
 
   return (
     <motion.div
@@ -24,16 +43,54 @@ export function BalanceCard({ balance, portfolioValue, totalPnl }: Props) {
       {/* Lime glow blob */}
       <div className="absolute -top-16 -right-16 h-48 w-48 rounded-full bg-lime/5 blur-3xl pointer-events-none" />
 
+      {/* Flash halo — green when up, red when down */}
+      <AnimatePresence>
+        {flashDir && (
+          <motion.div
+            key={flashDir + Date.now()}
+            initial={{ opacity: 0.6, scale: 0.96 }}
+            animate={{ opacity: 0, scale: 1.02 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.85, ease: "easeOut" }}
+            className={`absolute inset-0 rounded-3xl pointer-events-none border ${
+              flashDir === "up" ? "border-lime/40" : "border-red-400/40"
+            }`}
+          />
+        )}
+      </AnimatePresence>
+
       <p className="text-xs font-mono uppercase tracking-widest text-white/25 light:text-black/30 mb-5">
         Balance
       </p>
 
-      {/* Main balance */}
-      <div className="mb-1">
-        <span className="font-clash font-medium text-[clamp(42px,7vw,80px)] leading-none tracking-tight text-white light:text-black">
-          {fmt(balance)}
+      {/* Main balance — animated by GSAP via ref */}
+      <div className="mb-1 flex items-end gap-3">
+        <span
+          ref={balanceRef}
+          className="font-clash font-medium text-[clamp(42px,7vw,80px)] leading-none tracking-tight text-white light:text-black tabular-nums"
+        >
+          {fmtInt(balance)}
         </span>
+
+        {/* Delta indicator — flashes in when balance moves */}
+        <AnimatePresence>
+          {flashDir && (
+            <motion.span
+              key={"delta-" + balance}
+              initial={{ opacity: 0, y: flashDir === "up" ? 6 : -6, x: -4 }}
+              animate={{ opacity: 1, y: 0, x: 0 }}
+              exit={{ opacity: 0, y: flashDir === "up" ? -8 : 8 }}
+              transition={{ duration: 0.35, ease: "easeOut" }}
+              className={`mb-2 text-sm font-mono font-medium tabular-nums ${
+                flashDir === "up" ? "text-lime" : "text-red-400"
+              }`}
+            >
+              {flashDir === "up" ? "↑" : "↓"}
+            </motion.span>
+          )}
+        </AnimatePresence>
       </div>
+
       <p className="text-sm text-white/30 light:text-black/30 mb-8">mana</p>
 
       {/* Divider */}
@@ -46,7 +103,7 @@ export function BalanceCard({ balance, portfolioValue, totalPnl }: Props) {
             Portfolio
           </p>
           <p className="font-clash font-medium text-2xl text-white/80 light:text-black/80">
-            {fmt(portfolioValue)}
+            {fmtShort(portfolioValue)}
           </p>
         </div>
 
@@ -59,7 +116,7 @@ export function BalanceCard({ balance, portfolioValue, totalPnl }: Props) {
               ? <TrendingUp size={15} className="text-lime shrink-0" />
               : <TrendingDown size={15} className="text-red-400 shrink-0" />}
             <p className={`font-clash font-medium text-2xl ${isPositive ? "text-lime" : "text-red-400"}`}>
-              {isPositive ? "+" : "−"}{fmt(totalPnl)}
+              {isPositive ? "+" : "−"}{fmtShort(totalPnl)}
             </p>
           </div>
         </div>

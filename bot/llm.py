@@ -48,12 +48,15 @@ Decision framework:
 - SELL if the market is closing soon (< 48 hours) and you're in profit — lock it in
 - HOLD if your thesis is intact and there is still meaningful upside remaining
 - HOLD if the position moved against you but you believe it will recover based on evidence
+- Never SELL at a loss unless you explicitly believe the market is likely to keep moving against your position from here
+- If the position is currently losing and the evidence is mixed, uncertain, or merely absent, choose HOLD
 
 Respond with ONLY valid JSON:
 {
   "action": "SELL" | "HOLD",
   "confidence": 0.0–1.0,
-  "reasoning": "explanation of your decision"
+  "reasoning": "explanation of your decision",
+  "expects_further_move_against_position": true | false
 }"""
 
 SELL_USER_TEMPLATE = """Market: {question}
@@ -91,6 +94,64 @@ Low-balance threshold: M${threshold:.2f}
 
 Write a candid appeal asking the Manifold community to donate mana so this bot can keep trading."""
 
+# ── Effort classification ────────────────────────────────────────────────────
+
+# Topics where a wrong call is costly or evidence is inherently noisy
+_POLITICAL_KEYWORDS = frozenset({
+    "trump", "biden", "harris", "obama", "putin", "xi jinping", "zelensky",
+    "election", "vote", "votes", "voting", "ballot", "primary", "caucus",
+    "congress", "senate", "senate seat", "president", "presidential",
+    "republican", "democrat", "gop", "liberal", "conservative",
+    "abortion", "immigration", "gun", "border",
+    "ukraine", "russia", "china", "israel", "gaza", "taiwan", "iran",
+    "war", "ceasefire", "sanctions", "tariff", "tariffs", "nato", "nuclear",
+    "supreme court", "scotus", "indicted", "impeach",
+})
+
+# Words in search results that signal genuine evidential conflict
+_CONFLICT_MARKERS = (
+    "however,", "but ", "despite ", "contrary to",
+    "on the other hand", "mixed signals", "conflicting", "disputed",
+    "analysts disagree", "unclear", "uncertain", "unpredictable",
+    "could go either way", "split opinion",
+)
+
+# Vague resolution criteria that make the market genuinely ambiguous
+_AMBIGUITY_PHRASES = frozenset({
+    "significant", "substantially", "major", "notable", "enough",
+    "soon", "in the near future", "at some point", "meaningfully",
+    "roughly", "approximately", "around ", "about ",
+})
+
+
+def _classify_effort(question: str, search_context: str) -> str:
+    """Return a valid OpenAI reasoning effort based on market characteristics."""
+    q = question.lower()
+    ctx = search_context.lower()
+
+    # Politically charged topics — inherently noisy signals
+    if any(kw in q for kw in _POLITICAL_KEYWORDS):
+        return "high"
+
+    # Vague/ambiguous resolution criteria in the question
+    if sum(1 for phrase in _AMBIGUITY_PHRASES if phrase in q) >= 2:
+        return "high"
+
+    # Multiple conflicting signals in the search context
+    if sum(1 for marker in _CONFLICT_MARKERS if marker in ctx) >= 2:
+        return "high"
+
+    return "medium"
+
+
+def _normalize_reasoning_effort(reasoning_effort: str) -> str:
+    """Map legacy aliases to valid API values and reject unknown options early."""
+    normalized = {"normal": "medium"}.get(reasoning_effort, reasoning_effort)
+    valid = {"xhigh", "high", "medium", "low", "minimal", "none"}
+    if normalized not in valid:
+        raise ValueError(f"Unsupported reasoning_effort: {reasoning_effort}")
+    return normalized
+
 
 class LLMClient:
     def __init__(self, api_key: str, model: str):
@@ -107,29 +168,64 @@ class LLMClient:
             raw = raw.split("```")[1]
             if raw.startswith("json"):
                 raw = raw[4:]
+            raw = raw.strip()
+        # Extract first complete JSON object (safe against any preamble)
+        start = raw.find("{")
+        end = raw.rfind("}") + 1
+        if start != -1 and end > start:
+            raw = raw[start:end]
         return json.loads(raw)
 
-    async def decide(
+    # Token budgets include reasoning tokens + output tokens.
+    # Reasoning models can burn tokens thinking before writing a single word,
+    # so the budget must cover both phases or content comes back None.
+    _TOKEN_BUDGET = {"medium": 3_000, "high": 7_000}
+
+    async def _chat(self, messages: list[dict], reasoning_effort: str) -> str:
+        reasoning_effort = _normalize_reasoning_effort(reasoning_effort)
+        max_tokens = self._TOKEN_BUDGET.get(reasoning_effort, 5_000)
+        completion = await self._openai.chat.completions.create(
+            model=self._model,
+            messages=messages,
+            reasoning_effort=reasoning_effort,
+            max_completion_tokens=max_tokens,
+        )
+        choice = completion.choices[0]
+        content = choice.message.content
+
+        if content is None:
+            refusal = getattr(choice.message, "refusal", None)
+            if refusal:
+                raise ValueError(f"Model refused: {refusal}")
+            # High-effort exhausted the budget or hit a content issue — fall back to medium
+            if reasoning_effort == "high":
+                return await self._chat(messages, "medium")
+            raise ValueError(
+                f"Model returned null content (finish_reason={choice.finish_reason!r})"
+            )
+
+        return content
+
+    async def _decide_once(
         self,
         market_question: str,
         current_probability: float,
         search_context: str,
+        reasoning_effort: str,
     ) -> LLMDecision:
         user_msg = USER_TEMPLATE.format(
             question=market_question,
             probability=current_probability,
             search_context=search_context,
         )
-        completion = await self._openai.chat.completions.create(
-            model=self._model,
+        raw = await self._chat(
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": user_msg},
             ],
-            temperature=0.3,
-            max_tokens=1024,
+            reasoning_effort=reasoning_effort,
         )
-        data = self._parse_json_response(completion.choices[0].message.content)
+        data = self._parse_json_response(raw)
         return LLMDecision(
             action=TradeAction(data["action"]),
             outcome=BetOutcome(data["outcome"]) if data.get("outcome") else None,
@@ -137,6 +233,15 @@ class LLMClient:
             edge=float(data["edge"]),
             reasoning=data["reasoning"],
         )
+
+    async def decide(
+        self,
+        market_question: str,
+        current_probability: float,
+        search_context: str,
+    ) -> LLMDecision:
+        effort = _classify_effort(market_question, search_context)
+        return await self._decide_once(market_question, current_probability, search_context, effort)
 
     async def decide_sell(
         self,
@@ -147,12 +252,15 @@ class LLMClient:
         current_prob: float,
         hours_left: float,
         search_context: str,
+        total_spent: float = 0.0,
     ) -> dict:
-        # P&L from perspective of the position: YES shares gain when prob rises, NO shares gain when prob falls
         if outcome == "YES":
             pnl_pct = (current_prob - entry_prob) / entry_prob if entry_prob > 0 else 0.0
         else:
             pnl_pct = (entry_prob - current_prob) / (1 - entry_prob) if entry_prob < 1 else 0.0
+
+        # Bigger positions → a wrong sell/hold decision costs more → use high effort
+        effort = "high" if total_spent >= 15.0 else _classify_effort(market_question, search_context)
 
         user_msg = SELL_USER_TEMPLATE.format(
             question=market_question,
@@ -164,17 +272,22 @@ class LLMClient:
             hours_left=hours_left,
             search_context=search_context,
         )
-        completion = await self._openai.chat.completions.create(
-            model=self._model,
+        raw = await self._chat(
             messages=[
                 {"role": "system", "content": SELL_SYSTEM_PROMPT},
                 {"role": "user", "content": user_msg},
             ],
-            temperature=0.3,
-            max_tokens=512,
+            reasoning_effort=effort,
         )
-        data = self._parse_json_response(completion.choices[0].message.content)
-        return {"action": data["action"], "confidence": float(data["confidence"]), "reasoning": data["reasoning"]}
+        data = self._parse_json_response(raw)
+        return {
+            "action": data["action"],
+            "confidence": float(data["confidence"]),
+            "reasoning": data["reasoning"],
+            "expects_further_move_against_position": bool(
+                data.get("expects_further_move_against_position", False)
+            ),
+        }
 
     async def generate_low_mana_appeal(
         self,
@@ -189,16 +302,14 @@ class LLMClient:
             balance=balance,
             threshold=threshold,
         )
-        completion = await self._openai.chat.completions.create(
-            model=self._model,
+        raw = await self._chat(
             messages=[
                 {"role": "system", "content": LOW_MANA_SYSTEM_PROMPT},
                 {"role": "user", "content": user_msg},
             ],
-            temperature=0.8,
-            max_tokens=400,
+            reasoning_effort="medium",
         )
-        data = self._parse_json_response(completion.choices[0].message.content)
+        data = self._parse_json_response(raw)
         return {
             "title": data["title"].strip(),
             "body": data["body"].strip(),

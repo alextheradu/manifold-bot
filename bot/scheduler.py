@@ -17,6 +17,7 @@ class TradingScheduler:
         self.interval = interval_minutes
         self._scheduler = AsyncIOScheduler(timezone="UTC")
         self._running = False
+        self._paused = False
 
     def _next_run(self) -> datetime:
         return datetime.now(timezone.utc) + timedelta(minutes=self.interval)
@@ -59,6 +60,25 @@ class TradingScheduler:
             replace_existing=True,
         )
         self._scheduler.start()
+
+    async def pause(self):
+        self._paused = True
+        self._scheduler.pause_job("trading_cycle")
+        self.ws.set_status("paused", None)
+        await self.ws.broadcast({"type": "status", "data": {
+            "bot_status": "paused",
+            "next_run_at": None,
+        }})
+
+    async def resume(self):
+        self._paused = False
+        self._scheduler.resume_job("trading_cycle")
+        next_run = self._next_run()
+        self.ws.set_status("idle", next_run.isoformat())
+        await self.ws.broadcast({"type": "status", "data": {
+            "bot_status": "idle",
+            "next_run_at": next_run.isoformat(),
+        }})
 
     def stop(self):
         self._scheduler.shutdown(wait=False)

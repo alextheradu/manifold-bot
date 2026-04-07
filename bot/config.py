@@ -8,7 +8,7 @@ class Settings(BaseSettings):
     brave_search_api_key: str
     brave_search_base_url: str = "https://search.hackclub.com/res/v1/web/search"
     openrouter_api_key: str
-    openrouter_model: str = "anthropic/claude-sonnet-4-5"
+    openrouter_model: str = "openai/gpt-5.4-mini"
     max_bet_amount: float = 25.0
     max_turn_bet_amount: float = 100.0
     min_edge_threshold: float = 0.05

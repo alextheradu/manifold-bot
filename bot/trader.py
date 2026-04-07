@@ -150,6 +150,7 @@ class Trader:
         trades_executed = 0
         markets_analyzed = 0
         turn_spent = 0.0
+        current_balance = snap.balance
 
         for market in all_markets:
             # Skip markets closing very soon (< 6 hours) or in the distant future (> 2 years)
@@ -169,14 +170,22 @@ class Trader:
 
             # Research
             query = f"{market.question} news 2026 evidence"
-            search_context = await self.brave.search_and_summarize(query, count=5)
+            try:
+                search_context = await self.brave.search_and_summarize(query, count=5)
+            except Exception as e:
+                await self._emit("error", f"Search failed, skipping market: {e}")
+                continue
 
             # LLM decision
-            decision = await self.llm.decide(
-                market_question=market.question,
-                current_probability=market.probability,
-                search_context=search_context,
-            )
+            try:
+                decision = await self.llm.decide(
+                    market_question=market.question,
+                    current_probability=market.probability,
+                    search_context=search_context,
+                )
+            except Exception as e:
+                await self._emit("error", f"LLM decision failed, skipping market: {e}")
+                continue
 
             # Log thinking
             thinking = ThinkingEntry(
@@ -233,13 +242,20 @@ class Trader:
                     bet_id=result.get("betId"),
                 )
                 await self.db.insert_trade(trade)
+                current_balance -= bet_amount
                 await self.ws.broadcast({"type": "trade", "data": {
                     "market_question": market.question,
                     "market_url": market.url,
                     "outcome": decision.outcome.value,
+                    "action": "BUY",
                     "amount": bet_amount,
                     "probability_at_trade": market.probability,
                     "executed_at": trade.executed_at.isoformat(),
+                }})
+                await self.ws.broadcast({"type": "balance", "data": {
+                    "balance": current_balance,
+                    "portfolio_value": snap.portfolio_value,
+                    "total_pnl": snap.total_pnl,
                 }})
                 await self._emit(
                     "trade",
@@ -277,9 +293,21 @@ class Trader:
                 await self._emit("error", f"Failed to fetch market {contract_id}: {e}")
                 continue
 
+            # Resolved markets pay out automatically — manual sell returns 403
+            if market_data.get("isResolved"):
+                resolution = market_data.get("resolution", "unknown")
+                question = market_data.get("question", contract_id)
+                await self._emit("info", f"RESOLVED ({resolution}), skipping sell: {question[:55]}")
+                continue
+
             current_prob = market_data.get("probability", 0.5)
             question = market_data.get("question", pos.get("question", contract_id))
             url = market_data.get("url", pos.get("url", ""))
+
+            if outcome == "YES":
+                pnl_pct = (current_prob - entry_prob) / entry_prob if entry_prob > 0 else 0.0
+            else:
+                pnl_pct = (entry_prob - current_prob) / (1 - entry_prob) if entry_prob < 1 else 0.0
 
             close_ts = market_data.get("closeTime")
             now = datetime.now(timezone.utc)
@@ -290,7 +318,11 @@ class Trader:
 
             # Search for current context on this market
             query = f"{question} latest news 2026"
-            search_context = await self.brave.search_and_summarize(query, count=3)
+            try:
+                search_context = await self.brave.search_and_summarize(query, count=3)
+            except Exception as e:
+                await self._emit("error", f"Search failed for position {question[:40]}: {e}")
+                continue
 
             try:
                 sell_decision = await self.llm.decide_sell(
@@ -301,10 +333,27 @@ class Trader:
                     current_prob=current_prob,
                     hours_left=hours_left,
                     search_context=search_context,
+                    total_spent=total_spent,
                 )
             except Exception as e:
                 await self._emit("error", f"LLM sell decision failed for {contract_id}: {e}")
                 continue
+
+            if (
+                sell_decision["action"] == "SELL"
+                and pnl_pct < 0
+                and not sell_decision.get("expects_further_move_against_position", False)
+            ):
+                sell_decision["action"] = "HOLD"
+                sell_decision["reasoning"] = (
+                    f'{sell_decision["reasoning"]}\n\n'
+                    "Guardrail applied: position is currently at a loss, and the model did not explicitly"
+                    " say the market is likely to keep moving against this position, so the bot is holding."
+                )
+                await self._emit(
+                    "info",
+                    f"HOLD {outcome} position at a loss without explicit downtrend thesis: {question[:50]}",
+                )
 
             # Log the thinking
             thinking = ThinkingEntry(
@@ -327,6 +376,17 @@ class Trader:
             if sell_decision["action"] != "SELL":
                 await self._emit("info", f"HOLD {outcome} position: {question[:50]}")
                 continue
+
+            # Re-check resolution right before executing — the market can resolve during
+            # the LLM call (which may take many seconds), making the earlier guard stale.
+            try:
+                fresh = await self.manifold.get_market(contract_id)
+                if fresh.get("isResolved"):
+                    resolution = fresh.get("resolution", "?")
+                    await self._emit("info", f"RESOLVED ({resolution}) between analysis and sell — Manifold will auto-pay: {question[:50]}")
+                    continue
+            except Exception:
+                pass  # If the re-check itself fails, proceed and let sell handle it
 
             # Execute sell
             try:
@@ -353,7 +413,15 @@ class Trader:
                     "action": "SELL",
                     "pnl": pnl,
                 }})
+                # Note: sell proceeds go back to balance; broadcast a fresh snapshot
+                # at cycle end. For live UI, we can't emit a balance here easily
+                # since current_balance is scoped to run_cycle. Position reviews
+                # happen before the main loop, so the snapshot broadcast handles it.
                 pnl_str = f"M${pnl:+.2f}"
                 await self._emit("trade", f"SOLD {outcome} {net_shares:.1f} shares ({pnl_str}): {question[:45]}")
             except Exception as e:
-                await self._emit("error", f"Sell failed for {contract_id}: {e}")
+                status = getattr(getattr(e, "response", None), "status_code", None)
+                if status == 403:
+                    await self._emit("info", f"RESOLVED during sell — Manifold will auto-pay: {question[:50]}")
+                else:
+                    await self._emit("error", f"Sell failed for {contract_id}: {e}")

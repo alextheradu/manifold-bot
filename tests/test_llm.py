@@ -1,6 +1,6 @@
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
-from bot.llm import LLMClient
+from bot.llm import LLMClient, _classify_effort
 from bot.models import LLMDecision, TradeAction, BetOutcome
 
 
@@ -50,6 +50,8 @@ async def test_decide_returns_buy_decision():
     assert decision.outcome == BetOutcome.YES
     assert decision.confidence == 0.72
     assert decision.edge == 0.12
+    mock_client.chat.completions.create.assert_awaited_once()
+    assert mock_client.chat.completions.create.await_args.kwargs["reasoning_effort"] == "medium"
 
 
 async def test_decide_returns_skip_decision():
@@ -100,3 +102,16 @@ async def test_generate_low_mana_appeal_returns_post_fields():
     assert appeal["title"] == "Broke bot asking for mana"
     assert "automated Manifold trading bot" in appeal["body"]
     assert "donate mana" in appeal["body"]
+    mock_client.chat.completions.create.assert_awaited_once()
+    assert mock_client.chat.completions.create.await_args.kwargs["reasoning_effort"] == "medium"
+
+
+def test_classify_effort_uses_valid_openai_values():
+    assert _classify_effort(
+        question="Will AGI arrive by 2027?",
+        search_context="Multiple sources suggest 44% likelihood.",
+    ) == "medium"
+    assert _classify_effort(
+        question="Will Trump win the 2028 election?",
+        search_context="Polling remains mixed.",
+    ) == "high"

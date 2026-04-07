@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 
 interface Props {
-  status: "idle" | "running" | "error";
+  status: "idle" | "running" | "error" | "paused";
   nextRunAt: string | null;
 }
 
@@ -27,9 +27,10 @@ function useCountdown(target: string | null): string {
 }
 
 const CFG = {
-  idle:    { dot: "bg-white/30",  label: "Idle" },
-  running: { dot: "bg-lime",      label: "Running" },
-  error:   { dot: "bg-red-400",   label: "Error" },
+  idle:    { dot: "bg-white/30",   label: "Idle" },
+  running: { dot: "bg-lime",       label: "Running" },
+  error:   { dot: "bg-red-400",    label: "Error" },
+  paused:  { dot: "bg-amber-400",  label: "Paused" },
 };
 
 export function BotStatus({ status, nextRunAt }: Props) {

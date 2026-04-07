@@ -6,6 +6,7 @@ import { ThinkingFeed } from "@/components/ThinkingFeed";
 import { TradeHistory } from "@/components/TradeHistory";
 import { UpdatesFeed } from "@/components/UpdatesFeed";
 import { ForceRunButton } from "@/components/ForceRunButton";
+import { StopResumeButton } from "@/components/StopResumeButton";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { DashboardState, WsMessage } from "@/lib/types";
 
@@ -99,7 +100,11 @@ export default function Dashboard() {
           {/* Status + Force run */}
           <div className="flex-1 bg-woodsmoke-light light:bg-athensgray-light shadow-(--shadow-inset) rounded-3xl p-6 border border-white/5 light:border-black/5">
             <BotStatus status={state.bot_status} nextRunAt={state.next_run_at} />
-            <ForceRunButton disabled={state.bot_status === "running"} />
+            <ForceRunButton disabled={state.bot_status === "running" || state.bot_status === "paused"} />
+            <StopResumeButton
+              paused={state.bot_status === "paused"}
+              disabled={state.bot_status === "running"}
+            />
           </div>
 
           {/* Quick stats */}
